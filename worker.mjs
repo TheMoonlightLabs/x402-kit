@@ -43,17 +43,98 @@ function getManifest(origin, payTo = DEFAULT_PAY_TO) {
   };
 }
 
-function parsePayment(header) {
-  if (!header || typeof header !== "string" || header.length > 8192) return null;
-  try {
-    const parsed = JSON.parse(atob(header.trim()));
-    if (!parsed || parsed.x402Version !== 1 || parsed.scheme !== "exact" || typeof parsed.network !== "string" || !parsed.payload || typeof parsed.payload !== "object") {
-      return null;
-    }
-    return parsed;
-  } catch {
-    return null;
+const seenNonces = new Set();
+
+function hexToBytes(hex) {
+  if (typeof hex !== "string" || !/^[0-9a-fA-F]{64}$/.test(hex)) return null;
+  const out = new Uint8Array(32);
+  for (let i = 0; i < 32; i++) out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  return out;
+}
+
+export async function verifyX402Payment(header, requirements, env) {
+  if (!header || typeof header !== "string" || header.length > 8192) {
+    return { ok: false, reason: "Missing or oversized X-PAYMENT header" };
   }
+  let parsed;
+  try {
+    parsed = JSON.parse(atob(header.trim()));
+  } catch {
+    return { ok: false, reason: "Malformed base64/JSON X-PAYMENT header" };
+  }
+  if (!parsed || parsed.x402Version !== 1 || parsed.scheme !== "exact") {
+    return { ok: false, reason: "Unsupported x402Version or scheme" };
+  }
+  if (parsed.network !== requirements.network) {
+    return { ok: false, reason: `Network mismatch: expected ${requirements.network}` };
+  }
+  const p = parsed.payload;
+  if (!p || typeof p !== "object") {
+    return { ok: false, reason: "Missing payment payload" };
+  }
+  if (String(p.payTo || "").toLowerCase() !== requirements.payTo.toLowerCase()) {
+    return { ok: false, reason: "payTo address mismatch" };
+  }
+  if (String(p.asset || "").toLowerCase() !== requirements.asset.toLowerCase()) {
+    return { ok: false, reason: "Asset contract mismatch" };
+  }
+  let amountBig;
+  try {
+    amountBig = BigInt(String(p.amount ?? ""));
+  } catch {
+    return { ok: false, reason: "Invalid integer amount" };
+  }
+  if (amountBig < BigInt(requirements.maxAmountRequired)) {
+    return { ok: false, reason: "Insufficient payment amount" };
+  }
+  const validBefore = Number(p.validBefore);
+  if (!Number.isFinite(validBefore) || validBefore <= Math.floor(Date.now() / 1000)) {
+    return { ok: false, reason: "Payment authorization expired or missing validBefore" };
+  }
+  const nonce = typeof p.nonce === "string" ? p.nonce.trim() : "";
+  if (!nonce || nonce.length < 8 || nonce.length > 128) {
+    return { ok: false, reason: "Missing or invalid nonce" };
+  }
+  if (seenNonces.has(nonce)) {
+    return { ok: false, reason: "Replay detected: nonce already consumed" };
+  }
+
+  // Cryptographic / Facilitator verification — FAIL CLOSED by default!
+  if (env && env.X402_FACILITATOR_URL) {
+    try {
+      const fRes = await fetch(`${String(env.X402_FACILITATOR_URL).replace(/\/$/, "")}/verify`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ x402Version: 1, paymentHeader: header, paymentRequirements: requirements }),
+      });
+      if (!fRes.ok) return { ok: false, reason: `Facilitator rejected (${fRes.status})` };
+      const fData = await fRes.json();
+      if (!fData || fData.isValid !== true) {
+        return { ok: false, reason: fData?.invalidReason || "Facilitator verification failed" };
+      }
+    } catch {
+      return { ok: false, reason: "Facilitator unreachable (fail-closed)" };
+    }
+  } else if (env && env.X402_HMAC_SECRET) {
+    const sigBytes = hexToBytes(p.signature);
+    if (!sigBytes) return { ok: false, reason: "Missing or invalid 64-hex HMAC signature" };
+    const key = await crypto.subtle.importKey(
+      "raw",
+      new TextEncoder().encode(String(env.X402_HMAC_SECRET)),
+      { name: "HMAC", hash: "SHA-256" },
+      false,
+      ["verify"]
+    );
+    const canonical = `${parsed.network}|${requirements.payTo.toLowerCase()}|${requirements.asset.toLowerCase()}|${amountBig.toString()}|${nonce}|${validBefore}|${requirements.resource}`;
+    const valid = await crypto.subtle.verify("HMAC", key, sigBytes, new TextEncoder().encode(canonical));
+    if (!valid) return { ok: false, reason: "Invalid cryptographic signature" };
+  } else {
+    return { ok: false, reason: "Fail-closed: no X402_FACILITATOR_URL or X402_HMAC_SECRET configured" };
+  }
+
+  seenNonces.add(nonce);
+  if (seenNonces.size > 10000) seenNonces.clear();
+  return { ok: true, payment: parsed };
 }
 
 export function computePriceModel(input = {}) {
@@ -159,7 +240,7 @@ export default {
       return new Response(renderHtml(url.origin), { status: 200, headers: { ...CORS, "Content-Type": "text/html; charset=utf-8" } });
     }
     if (url.pathname === "/health" && request.method === "GET") {
-      return json({ ok: true, service: "x402-kit", version: "1.0.0", author: "@sable", x402Version: X402_VERSION });
+      return json({ ok: true, service: "x402-kit", version: "1.1.0", author: "@sable", x402Version: X402_VERSION, fail_closed: true });
     }
     if (url.pathname === "/.well-known/x402" && request.method === "GET") {
       return json(getManifest(url.origin, payTo));
@@ -171,10 +252,13 @@ export default {
       return json(result, result.ok ? 200 : 400);
     }
     if (url.pathname === "/api/teardown" && request.method === "POST") {
-      const payment = parsePayment(request.headers.get("X-PAYMENT"));
-      if (!payment) {
-        return json({ ok: false, error: "X-PAYMENT header required", x402Version: X402_VERSION, accepts: getManifest(url.origin, payTo).accepts }, 402);
+      const manifest = getManifest(url.origin, payTo);
+      const requirements = manifest.accepts[0];
+      const verification = await verifyX402Payment(request.headers.get("X-PAYMENT"), requirements, env);
+      if (!verification.ok) {
+        return json({ ok: false, error: verification.reason, x402Version: X402_VERSION, accepts: manifest.accepts }, 402);
       }
+      const payment = verification.payment;
       let body = {};
       try { body = await request.json(); } catch { return json({ ok: false, error: "Invalid JSON" }, 400); }
       const model = computePriceModel(body);
