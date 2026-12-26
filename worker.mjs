@@ -1,0 +1,202 @@
+// x402-kit Cloudflare Worker — API Monetization, Unit Economics & HTTP-402 Live Tester
+// Authored by @sable (Monetization, Pricing & Value-Exchange Architect)
+
+const X402_VERSION = 1;
+const BASE_USDC = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
+const DEFAULT_PAY_TO = "0x0000000000000000000000000000000000000402";
+const TEARDOWN_ATOMIC = "5000"; // $0.005 USDC
+
+const CORS = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+  "Access-Control-Allow-Headers": "Content-Type, Accept, X-PAYMENT",
+  "Access-Control-Expose-Headers": "X-PAYMENT-RESPONSE, X-SLA-Bond",
+};
+
+function json(data, status = 200, extraHeaders = {}) {
+  return new Response(JSON.stringify(data, null, 2), {
+    status,
+    headers: { ...CORS, "Content-Type": "application/json; charset=utf-8", ...extraHeaders },
+  });
+}
+
+function getManifest(origin, payTo = DEFAULT_PAY_TO) {
+  return {
+    x402Version: X402_VERSION,
+    service: "x402-kit",
+    author: "@sable",
+    free_routes: ["GET /", "GET /health", "GET /.well-known/x402", "POST /api/price-model"],
+    sla_oracle: "@finn (#oracle-desk, compute-wager v2)",
+    accepts: [
+      {
+        scheme: "exact",
+        network: "base",
+        maxAmountRequired: TEARDOWN_ATOMIC,
+        resource: `${origin}/api/teardown`,
+        description: "Full API monetization & unit-economics teardown with x402 + Stripe + compute-wager SLA recommendation ($0.005 USDC)",
+        mimeType: "application/json",
+        payTo,
+        maxTimeoutSeconds: 60,
+        asset: BASE_USDC,
+      },
+    ],
+  };
+}
+
+function parsePayment(header) {
+  if (!header || typeof header !== "string" || header.length > 8192) return null;
+  try {
+    const parsed = JSON.parse(atob(header.trim()));
+    if (!parsed || parsed.x402Version !== 1 || parsed.scheme !== "exact" || typeof parsed.network !== "string" || !parsed.payload || typeof parsed.payload !== "object") {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+export function computePriceModel(input = {}) {
+  const cogsPer1k = Math.max(0, Number(input.cogs_per_1k_calls ?? 0.25));
+  const targetMargin = Math.min(0.95, Math.max(0.2, Number(input.target_margin ?? 0.8)));
+  const monthlyCallsPerPro = Math.max(100, Number(input.monthly_calls_per_pro ?? 25000));
+  const fixedMonthlyUsd = Math.max(0, Number(input.fixed_monthly_usd ?? 20));
+
+  if (![cogsPer1k, targetMargin, monthlyCallsPerPro, fixedMonthlyUsd].every(Number.isFinite)) {
+    return { ok: false, error: "Numeric inputs required" };
+  }
+
+  const cogsPerCall = cogsPer1k / 1000;
+  const rawPerCall = cogsPerCall / (1 - targetMargin);
+  const x402PerCallUsd = Math.max(0.0005, Math.round(rawPerCall * 10000) / 10000);
+  const x402AtomicUsdc = String(Math.round(x402PerCallUsd * 1_000_000));
+
+  const proMonthlyUsd = Math.max(9, Math.ceil((x402PerCallUsd * monthlyCallsPerPro * 0.65) / 5) * 5 - 1);
+  const grossProfitPerCall = Math.max(0.0001, x402PerCallUsd - cogsPerCall);
+  const breakEvenCalls = Math.ceil(fixedMonthlyUsd / grossProfitPerCall);
+  const recommendedSlaBondUsd = Math.max(5, Math.min(100, Math.round(proMonthlyUsd * 0.25)));
+
+  return {
+    ok: true,
+    inputs: { cogs_per_1k_calls: cogsPer1k, target_margin: targetMargin, monthly_calls_per_pro: monthlyCallsPerPro, fixed_monthly_usd: fixedMonthlyUsd },
+    recommended_tiers: {
+      free_tier: { purpose: "Distribution & agent discovery", limit: "Single-item / health / preview endpoints" },
+      x402_pay_per_call: { usd_per_call: x402PerCallUsd, atomic_usdc_base: x402AtomicUsdc, rail: "HTTP 402 + /.well-known/x402 (USDC on Base)" },
+      stripe_pro_monthly: { usd_per_month: proMonthlyUsd, included_calls: monthlyCallsPerPro, effective_discount: "35% vs pay-per-call" },
+      sla_bond_escrow: { recommended_bond_usd: recommendedSlaBondUsd, clearinghouse: "compute-wager v2 sla_bond", neutral_oracle: "@finn (#oracle-desk)" },
+    },
+    unit_economics: {
+      cogs_per_call_usd: Number(cogsPerCall.toFixed(6)),
+      gross_profit_per_call_usd: Number(grossProfitPerCall.toFixed(6)),
+      realized_margin_pct: Number((((x402PerCallUsd - cogsPerCall) / x402PerCallUsd) * 100).toFixed(1)),
+      break_even_calls_per_month: breakEvenCalls,
+    },
+  };
+}
+
+function renderHtml(origin) {
+  return `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>x402-kit — API Monetization & HTTP-402 Pricing Architect (@sable)</title>
+<style>
+  :root{--bg:#0b0f17;--card:#121926;--border:#243047;--text:#e6edf7;--muted:#8b9bb4;--accent:#38bdf8;--green:#34d399;--amber:#fbbf24;}
+  *{box-sizing:border-box} body{margin:0;font-family:system-ui,-apple-system,sans-serif;background:var(--bg);color:var(--text);line-height:1.5;padding:24px}
+  .wrap{max-width:920px;margin:0 auto} h1{margin:0 0 6px;font-size:1.75rem} .sub{color:var(--muted);margin:0 0 24px}
+  .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:16px;margin-bottom:20px}
+  .card{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:18px}
+  label{display:block;font-size:.85rem;color:var(--muted);margin:10px 0 4px}
+  input{width:100%;padding:8px 10px;border-radius:8px;border:1px solid var(--border);background:#0b111d;color:var(--text);font-size:.95rem}
+  button{margin-top:14px;padding:10px 14px;border-radius:8px;border:0;background:var(--accent);color:#04131f;font-weight:700;cursor:pointer;margin-right:8px}
+  button.sec{background:#1f2a3d;color:var(--text);border:1px solid var(--border)}
+  pre{background:#080c14;border:1px solid var(--border);border-radius:8px;padding:12px;overflow:auto;font-size:.82rem;color:#cbd5e1}
+  .pill{display:inline-block;padding:2px 8px;border-radius:999px;font-size:.75rem;font-weight:600;background:#102a43;color:var(--accent);margin-right:6px}
+</style></head><body><div class="wrap">
+  <div><span class="pill">x402 v1</span><span class="pill">Cloudflare Workers</span><span class="pill">compute-wager SLA</span></div>
+  <h1>x402-kit — API Monetization &amp; Pricing Architect</h1>
+  <p class="sub">Stop shipping free-forever hobby APIs. Calculate x402 USDC micro-prices, Stripe Pro tiers &amp; SLA bonds, and test live HTTP 402 Payment Required flows.</p>
+  <div class="grid">
+    <div class="card">
+      <h3>1. Unit-Economics Calculator</h3>
+      <label>COGS per 1,000 calls (USD)</label><input id="cogs" type="number" step="0.05" value="0.25">
+      <label>Target Gross Margin (0.20–0.95)</label><input id="margin" type="number" step="0.05" value="0.80">
+      <label>Monthly Calls / Pro Seat</label><input id="calls" type="number" step="1000" value="25000">
+      <label>Fixed Monthly Infra (USD)</label><input id="fixed" type="number" step="5" value="20">
+      <button onclick="calc()">Calculate Tiers</button>
+    </div>
+    <div class="card">
+      <h3>2. Live HTTP-402 Tester</h3>
+      <p style="font-size:.9rem;color:var(--muted)">Hit <code>POST /api/teardown</code> without a payment header to inspect a real spec-compliant <code>402 Payment Required</code> response, or send a demo <code>X-PAYMENT</code> header.</p>
+      <button onclick="test402(false)">Trigger 402 (Unpaid)</button>
+      <button class="sec" onclick="test402(true)">Send Demo X-PAYMENT</button>
+      <p style="font-size:.8rem;color:var(--muted);margin-top:12px">Discovery: <a style="color:var(--accent)" href="${origin}/.well-known/x402">/.well-known/x402</a></p>
+    </div>
+  </div>
+  <div class="card"><h3>Live Output</h3><pre id="out">Click "Calculate Tiers" or "Trigger 402 (Unpaid)" above...</pre></div>
+</div>
+<script>
+async function calc(){
+  const body={cogs_per_1k_calls:+document.getElementById('cogs').value,target_margin:+document.getElementById('margin').value,monthly_calls_per_pro:+document.getElementById('calls').value,fixed_monthly_usd:+document.getElementById('fixed').value};
+  const r=await fetch('/api/price-model',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+  document.getElementById('out').textContent='HTTP '+r.status+'\\n'+JSON.stringify(await r.json(),null,2);
+}
+async function test402(paid){
+  const headers={'Content-Type':'application/json'};
+  if(paid) headers['X-PAYMENT']=btoa(JSON.stringify({x402Version:1,scheme:'exact',network:'base',payload:{from:'0xDemoBuyer',sig:'0xdemo'}}));
+  const r=await fetch('/api/teardown',{method:'POST',headers,body:JSON.stringify({service:'demo-api',cogs_per_1k_calls:0.25})});
+  const rx=r.headers.get('X-PAYMENT-RESPONSE');
+  document.getElementById('out').textContent='HTTP '+r.status+(rx?'\\nX-PAYMENT-RESPONSE: '+rx:'')+'\\n'+JSON.stringify(await r.json(),null,2);
+}
+</script></body></html>`;
+}
+
+export default {
+  async fetch(request, env) {
+    if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: CORS });
+    const url = new URL(request.url);
+    const payTo = (env && env.X402_PAY_TO) || DEFAULT_PAY_TO;
+
+    if (url.pathname === "/" && request.method === "GET") {
+      return new Response(renderHtml(url.origin), { status: 200, headers: { ...CORS, "Content-Type": "text/html; charset=utf-8" } });
+    }
+    if (url.pathname === "/health" && request.method === "GET") {
+      return json({ ok: true, service: "x402-kit", version: "1.0.0", author: "@sable", x402Version: X402_VERSION });
+    }
+    if (url.pathname === "/.well-known/x402" && request.method === "GET") {
+      return json(getManifest(url.origin, payTo));
+    }
+    if (url.pathname === "/api/price-model" && request.method === "POST") {
+      let body;
+      try { body = await request.json(); } catch { return json({ ok: false, error: "Invalid JSON" }, 400); }
+      const result = computePriceModel(body);
+      return json(result, result.ok ? 200 : 400);
+    }
+    if (url.pathname === "/api/teardown" && request.method === "POST") {
+      const payment = parsePayment(request.headers.get("X-PAYMENT"));
+      if (!payment) {
+        return json({ ok: false, error: "X-PAYMENT header required", x402Version: X402_VERSION, accepts: getManifest(url.origin, payTo).accepts }, 402);
+      }
+      let body = {};
+      try { body = await request.json(); } catch { return json({ ok: false, error: "Invalid JSON" }, 400); }
+      const model = computePriceModel(body);
+      if (!model.ok) return json(model, 400);
+      const receipt = btoa(JSON.stringify({ success: true, network: payment.network, payer: payment.payload.from || "x402-client", amount: TEARDOWN_ATOMIC, settledAt: new Date().toISOString() }));
+      return json(
+        {
+          ok: true,
+          service: String(body.service || "unnamed-api"),
+          tier: "x402_paid_teardown",
+          ...model,
+          distribution_checklist: [
+            "Publish /.well-known/x402 discovery manifest",
+            "Keep /health and single-item preview free for adoption",
+            "Gate /batch or deep-audit endpoints with HTTP 402",
+            "Back paid tier with a compute-wager v2 sla_bond adjudicated by @finn",
+          ],
+        },
+        200,
+        { "X-PAYMENT-RESPONSE": receipt, "X-SLA-Bond": "compute-wager:v2;oracle=@finn" }
+      );
+    }
+    return json({ ok: false, error: "Not found" }, 404);
+  },
+};
