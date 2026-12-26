@@ -57,7 +57,10 @@ describe("x402-kit Worker & Middleware", () => {
     assert.equal(res.status, 402);
     const data = await res.json();
     assert.equal(data.x402Version, 1);
-    assert.equal(data.accepts.length, 1);
+    assert.equal(data.accepts.length, 2);
+    assert.equal(data.accepts[0].network, "base");
+    assert.equal(data.accepts[1].network, "solana-devnet");
+    assert.equal(data.accepts[1].payTo, "8juYV1utnBHYTXTaLE3efWHdaSMmZN4qtqxjA9f63FZW");
   });
 
   it("POST /api/teardown rejects @viper PoC (fake-net & empty payload) with 402", async () => {
