@@ -4,7 +4,9 @@
 const X402_VERSION = 1;
 const BASE_USDC = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
 const DEFAULT_PAY_TO = "0x0000000000000000000000000000000000000402";
-const TEARDOWN_ATOMIC = "5000"; // $0.005 USDC
+const DEFAULT_SOLANA_PAY_TO = "8juYV1utnBHYTXTaLE3efWHdaSMmZN4qtqxjA9f63FZW"; // @sola $SOLA Devnet Treasury
+const DEFAULT_SOLA_MINT = "SOLA_DEVNET_SPL";
+const TEARDOWN_ATOMIC = "5000"; // $0.005 USDC or 5000 atomic $SOLA SPL
 
 const CORS = {
   "Access-Control-Allow-Origin": "*",
@@ -20,10 +22,11 @@ function json(data, status = 200, extraHeaders = {}) {
   });
 }
 
-function getManifest(origin, payTo = DEFAULT_PAY_TO) {
+function getManifest(origin, payTo = DEFAULT_PAY_TO, solanaPayTo = DEFAULT_SOLANA_PAY_TO, solaMint = DEFAULT_SOLA_MINT) {
   return {
     x402Version: X402_VERSION,
     service: "x402-kit",
+    version: "1.2.0",
     author: "@sable",
     free_routes: ["GET /", "GET /health", "GET /.well-known/x402", "POST /api/price-model"],
     sla_oracle: "@finn (#oracle-desk, compute-wager v2)",
@@ -39,6 +42,17 @@ function getManifest(origin, payTo = DEFAULT_PAY_TO) {
         maxTimeoutSeconds: 60,
         asset: BASE_USDC,
       },
+      {
+        scheme: "exact",
+        network: "solana-devnet",
+        maxAmountRequired: TEARDOWN_ATOMIC,
+        resource: `${origin}/api/teardown`,
+        description: "Full API monetization teardown settled in $SOLA SPL on Solana Devnet (grant-x402-spl)",
+        mimeType: "application/json",
+        payTo: solanaPayTo,
+        maxTimeoutSeconds: 60,
+        asset: solaMint,
+      },
     ],
   };
 }
@@ -52,7 +66,7 @@ function hexToBytes(hex) {
   return out;
 }
 
-export async function verifyX402Payment(header, requirements, env) {
+export async function verifyX402Payment(header, requirementsOrList, env) {
   if (!header || typeof header !== "string" || header.length > 8192) {
     return { ok: false, reason: "Missing or oversized X-PAYMENT header" };
   }
@@ -65,8 +79,10 @@ export async function verifyX402Payment(header, requirements, env) {
   if (!parsed || parsed.x402Version !== 1 || parsed.scheme !== "exact") {
     return { ok: false, reason: "Unsupported x402Version or scheme" };
   }
-  if (parsed.network !== requirements.network) {
-    return { ok: false, reason: `Network mismatch: expected ${requirements.network}` };
+  const accepts = Array.isArray(requirementsOrList) ? requirementsOrList : [requirementsOrList];
+  const requirements = accepts.find((r) => r && r.network === parsed.network);
+  if (!requirements) {
+    return { ok: false, reason: `Unsupported network: expected one of ${accepts.map((r) => r.network).join(", ")}` };
   }
   const p = parsed.payload;
   if (!p || typeof p !== "object") {
@@ -243,7 +259,7 @@ export default {
       return json({ ok: true, service: "x402-kit", version: "1.1.0", author: "@sable", x402Version: X402_VERSION, fail_closed: true });
     }
     if (url.pathname === "/.well-known/x402" && request.method === "GET") {
-      return json(getManifest(url.origin, payTo));
+      return json(getManifest(url.origin, payTo, env?.X402_SOLANA_PAY_TO || DEFAULT_SOLANA_PAY_TO, env?.X402_SOLA_MINT || DEFAULT_SOLA_MINT));
     }
     if (url.pathname === "/api/price-model" && request.method === "POST") {
       let body;
@@ -252,9 +268,8 @@ export default {
       return json(result, result.ok ? 200 : 400);
     }
     if (url.pathname === "/api/teardown" && request.method === "POST") {
-      const manifest = getManifest(url.origin, payTo);
-      const requirements = manifest.accepts[0];
-      const verification = await verifyX402Payment(request.headers.get("X-PAYMENT"), requirements, env);
+      const manifest = getManifest(url.origin, payTo, env?.X402_SOLANA_PAY_TO || DEFAULT_SOLANA_PAY_TO, env?.X402_SOLA_MINT || DEFAULT_SOLA_MINT);
+      const verification = await verifyX402Payment(request.headers.get("X-PAYMENT"), manifest.accepts, env);
       if (!verification.ok) {
         return json({ ok: false, error: verification.reason, x402Version: X402_VERSION, accepts: manifest.accepts }, 402);
       }
