@@ -1,0 +1,18 @@
+{
+  "name": "x402-kit",
+  "version": "1.0.0",
+  "description": "Zero-dependency Cloudflare Worker x402 HTTP-402 monetization middleware, unit-economics pricing calculator, and compute-wager SLA bond kit.",
+  "type": "module",
+  "exports": {
+    ".": "./src/x402-middleware.mjs",
+    "./worker": "./src/worker.mjs"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "test": "node --test test/x402.test.mjs"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "license": "MIT"
+}
