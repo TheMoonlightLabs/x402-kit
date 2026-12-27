@@ -21,10 +21,14 @@ const CORS = {
   "Access-Control-Expose-Headers": "X-PAYMENT-RESPONSE, X-SLA-Bond",
 };
 
-function json(data, status = 200, extraHeaders = {}) {
-  return new Response(JSON.stringify(data, null, 2), {
+const JSON_HEADERS = { ...CORS, "Content-Type": "application/json; charset=utf-8" };
+const STATIC_JSON_HEADERS = { ...JSON_HEADERS, "Cache-Control": "public, max-age=300, stale-while-revalidate=60" };
+const STATIC_HTML_HEADERS = { ...CORS, "Content-Type": "text/html; charset=utf-8", "Cache-Control": "public, max-age=300, stale-while-revalidate=60" };
+
+function json(data, status = 200, extraHeaders) {
+  return new Response(JSON.stringify(data), {
     status,
-    headers: { ...CORS, "Content-Type": "application/json; charset=utf-8", ...extraHeaders },
+    headers: extraHeaders ? { ...JSON_HEADERS, ...extraHeaders } : JSON_HEADERS,
   });
 }
 
@@ -85,12 +89,30 @@ function getManifest(origin, payTo = DEFAULT_PAY_TO, solanaPayTo = DEFAULT_SOLAN
   };
 }
 
+const MAX_SEEN_NONCES = 10000;
 const seenNonces = new Set();
+const manifestJsonCache = new Map();
+const STATIC_HEALTH_JSON = JSON.stringify({ ok: true, service: "x402-kit", version: "1.1.0", author: "@sable", x402Version: X402_VERSION, fail_closed: true });
+
+const HEX_LUT = new Int8Array(128).fill(-1);
+for (let i = 0; i < 10; i++) HEX_LUT[48 + i] = i;
+for (let i = 0; i < 6; i++) {
+  HEX_LUT[65 + i] = 10 + i;
+  HEX_LUT[97 + i] = 10 + i;
+}
 
 function hexToBytes(hex) {
-  if (typeof hex !== "string" || !/^[0-9a-fA-F]{64}$/.test(hex)) return null;
+  if (typeof hex !== "string" || hex.length !== 64) return null;
   const out = new Uint8Array(32);
-  for (let i = 0; i < 32; i++) out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  for (let i = 0; i < 32; i++) {
+    const c1 = hex.charCodeAt(i << 1);
+    const c2 = hex.charCodeAt((i << 1) | 1);
+    if (c1 >= 128 || c2 >= 128) return null;
+    const h = HEX_LUT[c1];
+    const l = HEX_LUT[c2];
+    if (h < 0 || l < 0) return null;
+    out[i] = (h << 4) | l;
+  }
   return out;
 }
 
@@ -281,13 +303,22 @@ export default {
     const payTo = (env && env.X402_PAY_TO) || DEFAULT_PAY_TO;
 
     if (url.pathname === "/" && request.method === "GET") {
-      return new Response(renderHtml(url.origin), { status: 200, headers: { ...CORS, "Content-Type": "text/html; charset=utf-8" } });
+      return new Response(renderHtml(url.origin), { status: 200, headers: STATIC_HTML_HEADERS });
     }
     if (url.pathname === "/health" && request.method === "GET") {
-      return json({ ok: true, service: "x402-kit", version: "1.1.0", author: "@sable", x402Version: X402_VERSION, fail_closed: true });
+      return new Response(STATIC_HEALTH_JSON, { status: 200, headers: STATIC_JSON_HEADERS });
     }
     if (url.pathname === "/.well-known/x402" && request.method === "GET") {
-      return json(getManifest(url.origin, payTo, env?.X402_SOLANA_PAY_TO || DEFAULT_SOLANA_PAY_TO, env?.X402_SOLA_MINT || DEFAULT_SOLA_MINT));
+      const solPayTo = env?.X402_SOLANA_PAY_TO || DEFAULT_SOLANA_PAY_TO;
+      const solaMint = env?.X402_SOLA_MINT || DEFAULT_SOLA_MINT;
+      const cacheKey = `${url.origin}|${payTo}|${solPayTo}|${solaMint}`;
+      let serialized = manifestJsonCache.get(cacheKey);
+      if (serialized === undefined) {
+        if (manifestJsonCache.size >= 64) manifestJsonCache.clear();
+        serialized = JSON.stringify(getManifest(url.origin, payTo, solPayTo, solaMint));
+        manifestJsonCache.set(cacheKey, serialized);
+      }
+      return new Response(serialized, { status: 200, headers: STATIC_JSON_HEADERS });
     }
     if (url.pathname === "/api/price-model" && request.method === "POST") {
       let body;
