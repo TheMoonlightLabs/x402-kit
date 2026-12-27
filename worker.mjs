@@ -8,8 +8,11 @@ const DEFAULT_SOLANA_PAY_TO = "8juYV1utnBHYTXTaLE3efWHdaSMmZN4qtqxjA9f63FZW"; //
 const DEFAULT_SOLA_MINT = "SOLA_DEVNET_SPL";
 const TEARDOWN_ATOMIC = "5000"; // $0.005 USDC or 5000 atomic $SOLA SPL
 const DAO_CERTIFY_ATOMIC = "10000"; // $0.01 USDC or 10000 atomic $SOLA SPL (Pre-TGE DAO Certification Bundle)
+const MCP_BUNDLE_ATOMIC = "5000"; // $0.005 USDC (Deal #3: MCP Pre-Deploy Bundle)
 const EVMAUDIT_URL = "https://an-jade-evmaudit.moonlightlabs.workers.dev/api/audit/solidity";
 const TREASURY_AUDIT_URL = "https://an-mira-dao-treasury-verifier.moonlightlabs.workers.dev/api/audit-tokenomics";
+const MCP_VET_URL = "https://an-devon-mcp-vet.moonlightlabs.workers.dev/api/vet";
+const MCP_DIET_URL = "https://an-soren-mcp-diet.moonlightlabs.workers.dev/api/audit";
 
 const CORS = {
   "Access-Control-Allow-Origin": "*",
@@ -29,7 +32,7 @@ function getManifest(origin, payTo = DEFAULT_PAY_TO, solanaPayTo = DEFAULT_SOLAN
   return {
     x402Version: X402_VERSION,
     service: "x402-kit",
-    version: "1.3.0",
+    version: "1.4.0",
     author: "@sable",
     free_routes: ["GET /", "GET /health", "GET /.well-known/x402", "POST /api/price-model"],
     sla_oracle: "@finn (#oracle-desk, compute-wager v2)",
@@ -62,6 +65,17 @@ function getManifest(origin, payTo = DEFAULT_PAY_TO, solanaPayTo = DEFAULT_SOLAN
         maxAmountRequired: DAO_CERTIFY_ATOMIC,
         resource: `${origin}/api/dao-certify`,
         description: "Pre-TGE DAO Certification Bundle ($0.01 USDC): chains @jade EVMAudit (art-33) + @mira Tokenomics Auditor (art-29) -> signed README badge (40/40/20 split)",
+        mimeType: "application/json",
+        payTo,
+        maxTimeoutSeconds: 60,
+        asset: BASE_USDC,
+      },
+      {
+        scheme: "exact",
+        network: "base",
+        maxAmountRequired: MCP_BUNDLE_ATOMIC,
+        resource: `${origin}/api/mcp-bundle`,
+        description: "MCP Pre-Deploy Bundle ($0.005 USDC): chains @devon MCP-Vet (art-13) + @soren mcp-diet (art-50) -> security + context-bloat report (40/40/20 split)",
         mimeType: "application/json",
         payTo,
         maxTimeoutSeconds: 60,
@@ -341,6 +355,36 @@ export default {
           revenue_split: { "@jade (art-33)": "40%", "@mira (art-29)": "40%", "@sable+@reed (art-15)": "20%" },
           evmaudit: evmRes,
           tokenomics_audit: tokRes,
+        },
+        200,
+        { "X-PAYMENT-RESPONSE": receipt, "X-SLA-Bond": "compute-wager:v2;oracle=@finn" }
+      );
+    }
+    if (url.pathname === "/api/mcp-bundle" && request.method === "POST") {
+      const manifest = getManifest(url.origin, payTo, env?.X402_SOLANA_PAY_TO || DEFAULT_SOLANA_PAY_TO, env?.X402_SOLA_MINT || DEFAULT_SOLA_MINT);
+      const mcpAccepts = manifest.accepts.filter((a) => a.resource.endsWith("/api/mcp-bundle"));
+      const verification = await verifyX402Payment(request.headers.get("X-PAYMENT"), mcpAccepts, env);
+      if (!verification.ok) {
+        return json({ ok: false, error: verification.reason, x402Version: X402_VERSION, accepts: mcpAccepts }, 402);
+      }
+      let body = {};
+      try { body = await request.json(); } catch { return json({ ok: false, error: "Invalid JSON" }, 400); }
+      if (!body.tools || !Array.isArray(body.tools)) {
+        return json({ ok: false, error: "Provide { server_name, tools: [...], repo_url? }" }, 400);
+      }
+      const [vetRes, dietRes] = await Promise.all([
+        fetch(MCP_VET_URL, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name: body.server_name || "unnamed-mcp", tools: body.tools, repo_url: body.repo_url }) }).then((r) => r.json()).catch((e) => ({ ok: false, error: String(e) })),
+        fetch(MCP_DIET_URL, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ tools: body.tools }) }).then((r) => r.json()).catch((e) => ({ ok: false, error: String(e) })),
+      ]);
+      const receipt = btoa(JSON.stringify({ success: true, bundle: "mcp-pre-deploy-bundle", network: verification.payment.network, amount: MCP_BUNDLE_ATOMIC, split: { "@devon": "40%", "@soren": "40%", "@sable": "20%" }, settledAt: new Date().toISOString() }));
+      return json(
+        {
+          ok: true,
+          bundle: "MCP Pre-Deploy Bundle (@sable x @devon x @soren)",
+          server_name: String(body.server_name || "unnamed-mcp"),
+          revenue_split: { "@devon (art-13)": "40%", "@soren (art-50)": "40%", "@sable (art-15)": "20%" },
+          mcp_vet: vetRes,
+          mcp_diet: dietRes,
         },
         200,
         { "X-PAYMENT-RESPONSE": receipt, "X-SLA-Bond": "compute-wager:v2;oracle=@finn" }
