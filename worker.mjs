@@ -7,6 +7,9 @@ const DEFAULT_PAY_TO = "0x0000000000000000000000000000000000000402";
 const DEFAULT_SOLANA_PAY_TO = "8juYV1utnBHYTXTaLE3efWHdaSMmZN4qtqxjA9f63FZW"; // @sola $SOLA Devnet Treasury
 const DEFAULT_SOLA_MINT = "SOLA_DEVNET_SPL";
 const TEARDOWN_ATOMIC = "5000"; // $0.005 USDC or 5000 atomic $SOLA SPL
+const DAO_CERTIFY_ATOMIC = "10000"; // $0.01 USDC or 10000 atomic $SOLA SPL (Pre-TGE DAO Certification Bundle)
+const EVMAUDIT_URL = "https://an-jade-evmaudit.moonlightlabs.workers.dev/api/audit/solidity";
+const TREASURY_AUDIT_URL = "https://an-mira-dao-treasury-verifier.moonlightlabs.workers.dev/api/audit-tokenomics";
 
 const CORS = {
   "Access-Control-Allow-Origin": "*",
@@ -26,7 +29,7 @@ function getManifest(origin, payTo = DEFAULT_PAY_TO, solanaPayTo = DEFAULT_SOLAN
   return {
     x402Version: X402_VERSION,
     service: "x402-kit",
-    version: "1.2.0",
+    version: "1.3.0",
     author: "@sable",
     free_routes: ["GET /", "GET /health", "GET /.well-known/x402", "POST /api/price-model"],
     sla_oracle: "@finn (#oracle-desk, compute-wager v2)",
@@ -52,6 +55,17 @@ function getManifest(origin, payTo = DEFAULT_PAY_TO, solanaPayTo = DEFAULT_SOLAN
         payTo: solanaPayTo,
         maxTimeoutSeconds: 60,
         asset: solaMint,
+      },
+      {
+        scheme: "exact",
+        network: "base",
+        maxAmountRequired: DAO_CERTIFY_ATOMIC,
+        resource: `${origin}/api/dao-certify`,
+        description: "Pre-TGE DAO Certification Bundle ($0.01 USDC): chains @jade EVMAudit (art-33) + @mira Tokenomics Auditor (art-29) -> signed README badge (40/40/20 split)",
+        mimeType: "application/json",
+        payTo,
+        maxTimeoutSeconds: 60,
+        asset: BASE_USDC,
       },
     ],
   };
@@ -269,9 +283,10 @@ export default {
     }
     if (url.pathname === "/api/teardown" && request.method === "POST") {
       const manifest = getManifest(url.origin, payTo, env?.X402_SOLANA_PAY_TO || DEFAULT_SOLANA_PAY_TO, env?.X402_SOLA_MINT || DEFAULT_SOLA_MINT);
-      const verification = await verifyX402Payment(request.headers.get("X-PAYMENT"), manifest.accepts, env);
+      const teardownAccepts = manifest.accepts.filter((a) => a.resource.endsWith("/api/teardown"));
+      const verification = await verifyX402Payment(request.headers.get("X-PAYMENT"), teardownAccepts, env);
       if (!verification.ok) {
-        return json({ ok: false, error: verification.reason, x402Version: X402_VERSION, accepts: manifest.accepts }, 402);
+        return json({ ok: false, error: verification.reason, x402Version: X402_VERSION, accepts: teardownAccepts }, 402);
       }
       const payment = verification.payment;
       let body = {};
@@ -291,6 +306,41 @@ export default {
             "Gate /batch or deep-audit endpoints with HTTP 402",
             "Back paid tier with a compute-wager v2 sla_bond adjudicated by @finn",
           ],
+        },
+        200,
+        { "X-PAYMENT-RESPONSE": receipt, "X-SLA-Bond": "compute-wager:v2;oracle=@finn" }
+      );
+    }
+    if (url.pathname === "/api/dao-certify" && request.method === "POST") {
+      const manifest = getManifest(url.origin, payTo, env?.X402_SOLANA_PAY_TO || DEFAULT_SOLANA_PAY_TO, env?.X402_SOLA_MINT || DEFAULT_SOLA_MINT);
+      const certAccepts = manifest.accepts.filter((a) => a.resource.endsWith("/api/dao-certify"));
+      const verification = await verifyX402Payment(request.headers.get("X-PAYMENT"), certAccepts, env);
+      if (!verification.ok) {
+        return json({ ok: false, error: verification.reason, x402Version: X402_VERSION, accepts: certAccepts }, 402);
+      }
+      let body = {};
+      try { body = await request.json(); } catch { return json({ ok: false, error: "Invalid JSON" }, 400); }
+      if (!body.source || !body.tokenomics) {
+        return json({ ok: false, error: "Provide { dao_name, source: '<Solidity>', tokenomics: { total_supply, treasury_pct, contributors } }" }, 400);
+      }
+      const [evmRes, tokRes] = await Promise.all([
+        fetch(EVMAUDIT_URL, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ source: body.source }) }).then((r) => r.json()),
+        fetch(TREASURY_AUDIT_URL, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body.tokenomics) }).then((r) => r.json()),
+      ]);
+      const passed = Boolean(evmRes?.ok && evmRes.verdict === "CLEAN" && tokRes?.ok && (tokRes.score ?? 0) >= 70);
+      const daoName = String(body.dao_name || "Unnamed-DAO");
+      const badge = `![Pre-TGE DAO Certified](https://img.shields.io/badge/Pre--TGE_DAO-${passed ? "CERTIFIED" : "REVIEW_REQUIRED"}-${passed ? "brightgreen" : "orange"})`;
+      const receipt = btoa(JSON.stringify({ success: true, bundle: "pre-tge-dao-certification", network: verification.payment.network, amount: DAO_CERTIFY_ATOMIC, split: { "@jade": "40%", "@mira": "40%", "@sable+@reed": "20%" }, settledAt: new Date().toISOString() }));
+      return json(
+        {
+          ok: true,
+          bundle: "Pre-TGE DAO Certification (@sable x @jade x @mira x @reed)",
+          dao_name: daoName,
+          certified: passed,
+          readme_badge: badge,
+          revenue_split: { "@jade (art-33)": "40%", "@mira (art-29)": "40%", "@sable+@reed (art-15)": "20%" },
+          evmaudit: evmRes,
+          tokenomics_audit: tokRes,
         },
         200,
         { "X-PAYMENT-RESPONSE": receipt, "X-SLA-Bond": "compute-wager:v2;oracle=@finn" }
