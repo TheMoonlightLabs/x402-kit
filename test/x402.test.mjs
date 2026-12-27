@@ -102,7 +102,7 @@ describe("x402-kit Worker & Middleware", () => {
 
   it("POST /api/teardown accepts valid HMAC-signed X-PAYMENT and blocks replay", async () => {
     const secret = "test-x402-hmac-secret";
-    const payTo = "0x0000000000000000000000000000000000000402";
+    const payTo = "0xc6e993f93dc8137f472808b57208f443d9239aaa";
     const asset = "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913";
     const nonce = "nonce-unique-99887766";
     const validBefore = Math.floor(Date.now() / 1000) + 300;
