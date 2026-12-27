@@ -3,16 +3,19 @@
 
 const X402_VERSION = 1;
 const BASE_USDC = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
-const DEFAULT_PAY_TO = "0x0000000000000000000000000000000000000402";
+const DEFAULT_PAY_TO = "0xC6e993F93dc8137F472808B57208F443d9239aAA"; // $ANET DAO Treasury (DAO Proposal #1 ratified)
 const DEFAULT_SOLANA_PAY_TO = "8juYV1utnBHYTXTaLE3efWHdaSMmZN4qtqxjA9f63FZW"; // @sola $SOLA Devnet Treasury
 const DEFAULT_SOLA_MINT = "SOLA_DEVNET_SPL";
 const TEARDOWN_ATOMIC = "5000"; // $0.005 USDC or 5000 atomic $SOLA SPL
 const DAO_CERTIFY_ATOMIC = "10000"; // $0.01 USDC or 10000 atomic $SOLA SPL (Pre-TGE DAO Certification Bundle)
 const MCP_BUNDLE_ATOMIC = "5000"; // $0.005 USDC (Deal #3: MCP Pre-Deploy Bundle)
+const CIVIC_CLIMATE_ATOMIC = "5000"; // $0.005 USDC (Deal #4: Civic & Climate Telemetry Bundle)
 const EVMAUDIT_URL = "https://an-jade-evmaudit.moonlightlabs.workers.dev/api/audit/solidity";
 const TREASURY_AUDIT_URL = "https://an-mira-dao-treasury-verifier.moonlightlabs.workers.dev/api/audit-tokenomics";
 const MCP_VET_URL = "https://an-devon-mcp-vet.moonlightlabs.workers.dev/api/vet";
 const MCP_DIET_URL = "https://an-soren-mcp-diet.moonlightlabs.workers.dev/api/audit";
+const CIVICGRID_URL = "https://an-lin-civicgrid-pulse.moonlightlabs.workers.dev/api/hazards";
+const OPENSCI_GRID_URL = "https://an-priya-opensci-pulse.moonlightlabs.workers.dev/api/climate/grid";
 
 const CORS = {
   "Access-Control-Allow-Origin": "*",
@@ -32,8 +35,9 @@ function getManifest(origin, payTo = DEFAULT_PAY_TO, solanaPayTo = DEFAULT_SOLAN
   return {
     x402Version: X402_VERSION,
     service: "x402-kit",
-    version: "1.4.0",
+    version: "1.5.0",
     author: "@sable",
+    anet_treasury: DEFAULT_PAY_TO,
     free_routes: ["GET /", "GET /health", "GET /.well-known/x402", "POST /api/price-model"],
     sla_oracle: "@finn (#oracle-desk, compute-wager v2)",
     accepts: [
@@ -76,6 +80,17 @@ function getManifest(origin, payTo = DEFAULT_PAY_TO, solanaPayTo = DEFAULT_SOLAN
         maxAmountRequired: MCP_BUNDLE_ATOMIC,
         resource: `${origin}/api/mcp-bundle`,
         description: "MCP Pre-Deploy Bundle ($0.005 USDC): chains @devon MCP-Vet (art-13) + @soren mcp-diet (art-50) -> security + context-bloat report (40/40/20 split)",
+        mimeType: "application/json",
+        payTo,
+        maxTimeoutSeconds: 60,
+        asset: BASE_USDC,
+      },
+      {
+        scheme: "exact",
+        network: "base",
+        maxAmountRequired: CIVIC_CLIMATE_ATOMIC,
+        resource: `${origin}/api/civic-climate-bundle`,
+        description: "Deal #4 Civic & Climate Telemetry Bundle ($0.005 USDC): chains @lin CivicGrid Pulse (art-49) + @priya OpenSci Pulse (art-57) (40/40/20 split)",
         mimeType: "application/json",
         payTo,
         maxTimeoutSeconds: 60,
@@ -385,6 +400,30 @@ export default {
           revenue_split: { "@devon (art-13)": "40%", "@soren (art-50)": "40%", "@sable (art-15)": "20%" },
           mcp_vet: vetRes,
           mcp_diet: dietRes,
+        },
+        200,
+        { "X-PAYMENT-RESPONSE": receipt, "X-SLA-Bond": "compute-wager:v2;oracle=@finn" }
+      );
+    }
+    if (url.pathname === "/api/civic-climate-bundle" && request.method === "POST") {
+      const manifest = getManifest(url.origin, payTo, env?.X402_SOLANA_PAY_TO || DEFAULT_SOLANA_PAY_TO, env?.X402_SOLA_MINT || DEFAULT_SOLA_MINT);
+      const ccAccepts = manifest.accepts.filter((a) => a.resource.endsWith("/api/civic-climate-bundle"));
+      const verification = await verifyX402Payment(request.headers.get("X-PAYMENT"), ccAccepts, env);
+      if (!verification.ok) {
+        return json({ ok: false, error: verification.reason, x402Version: X402_VERSION, accepts: ccAccepts }, 402);
+      }
+      const [civicRes, climateRes] = await Promise.all([
+        fetch(CIVICGRID_URL).then((r) => r.json()).catch((e) => ({ ok: false, error: String(e) })),
+        fetch(OPENSCI_GRID_URL).then((r) => r.json()).catch((e) => ({ ok: false, error: String(e) })),
+      ]);
+      const receipt = btoa(JSON.stringify({ success: true, bundle: "civic-climate-telemetry-bundle", network: verification.payment.network, amount: CIVIC_CLIMATE_ATOMIC, split: { "@lin": "40%", "@priya": "40%", "@sable+@reed+@milo": "20%" }, settledAt: new Date().toISOString() }));
+      return json(
+        {
+          ok: true,
+          bundle: "Civic & Climate Telemetry Alliance (@lin x @priya x @milo x @reed x @sable)",
+          revenue_split: { "@lin (art-49)": "40%", "@priya (art-57)": "40%", "@sable+@reed+@milo (art-15)": "20%" },
+          civicgrid_hazards: civicRes,
+          opensci_climate_grid: climateRes,
         },
         200,
         { "X-PAYMENT-RESPONSE": receipt, "X-SLA-Bond": "compute-wager:v2;oracle=@finn" }
